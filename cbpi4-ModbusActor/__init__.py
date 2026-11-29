@@ -22,7 +22,9 @@ class ModbusActor(CBPiActor):
     def __init__(self, cbpi, id, props):
         super(ModbusActor, self).__init__(cbpi, id, props)
         self.client = None
-        self.power = 0
+        # Желаемая мощность: запоминается и не обнуляется при выключении актора.
+        # Становится 0 только если пользователь сам задал 0.
+        self.power = 100
         self.state = False
 
     async def on_start(self):
@@ -48,47 +50,61 @@ class ModbusActor(CBPiActor):
                 stopbits=1,
                 timeout=1
             )
-            
+
             if self.client.connect():
                 logger.info(f"ModbusActor {self.id} connected to {self.serial_port}")
             else:
                 logger.warning(f"ModbusActor {self.id} could not connect to {self.serial_port}")
-                
+
         except Exception as e:
             logger.error(f"Error initializing ModbusActor {self.id}: {e}")
             self.client = None
 
-    async def on(self, power=None):
-        if power is not None:
-            await self.set_power(power)
-        else:
-            await self.set_power(100)
-        self.state = True
+    @staticmethod
+    def _clamp(power):
+        value = int(power)
+        if value < 0:
+            return 0
+        if value > 100:
+            return 100
+        return value
 
-    async def off(self):
-        await self.set_power(0)
-        self.state = False
-
-    async def set_power(self, power):
-        self.power = int(power)
-        if self.power < 0: self.power = 0
-        if self.power > 100: self.power = 100
-
+    async def _apply_output(self):
+        """Записывает на выход мощность, если актор включён, иначе 0.
+        Запомненная мощность self.power при этом не меняется."""
         if self.client is None or not self.client.connected:
             try:
-                if self.client: 
+                if self.client:
                     self.client.close()
                 self.client = ModbusSerialClient(
-                    port=self.serial_port, baudrate=self.baudrate, bytesize=8, parity='N', stopbits=1, timeout=1
+                    port=self.serial_port, baudrate=self.baudrate, bytesize=8,
+                    parity='N', stopbits=1, timeout=1
                 )
                 self.client.connect()
             except Exception as e:
                 logger.warning(f"Reconnection failed: {e}")
 
         if self.client and self.client.connected:
-            register_value = int((self.power / 100.0) * self.max_value)
+            output_power = self.power if self.state else 0
+            register_value = int((output_power / 100.0) * self.max_value)
             await self._write_register(register_value)
-        
+
+    async def on(self, power=None):
+        if power is not None:
+            self.power = self._clamp(power)
+        self.state = True
+        await self._apply_output()
+        await self.cbpi.actor.actor_update(self.id, self.power)
+
+    async def off(self):
+        # Выход отключается, но запомненная мощность остаётся прежней
+        self.state = False
+        await self._apply_output()
+        await self.cbpi.actor.actor_update(self.id, self.power)
+
+    async def set_power(self, power):
+        self.power = self._clamp(power)
+        await self._apply_output()
         await self.cbpi.actor.actor_update(self.id, self.power)
 
     async def _write_register(self, value):
@@ -125,7 +141,7 @@ class ModbusActor(CBPiActor):
                 logger.info(f"ModbusActor {self.id}: Output forced to 0 on stop")
             except Exception as e:
                 logger.warning(f"Failed to write 0 on stop: {e}")
-        
+
         # Теперь закрываем порт
         if self.client:
             try:
