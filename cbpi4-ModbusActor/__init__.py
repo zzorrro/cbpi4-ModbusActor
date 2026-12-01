@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import threading
+import time
 from cbpi.api import CBPiActor, Property, parameters, action
 
 logger = logging.getLogger(__name__)
@@ -9,6 +11,91 @@ try:
 except ImportError:
     logger.error("pymodbus not installed. Run: pipx runpip cbpi4 install pymodbus pyserial")
     ModbusSerialClient = None
+
+TIMEOUT = 0.5        # секунд ожидания ответа
+RETRIES = 0          # повторы запроса отключены
+RETRY_PAUSE = 5.0    # пауза между попытками периодической записи при потере связи
+REFRESH_SEC = 2      # период повторной записи нужного значения
+
+_buses = {}          # порт -> общий клиент
+
+
+class _Bus:
+    """Один клиент на serial-порт, все записи по очереди."""
+
+    def __init__(self, port, baudrate):
+        self.port = port
+        self.baudrate = baudrate
+        self.lock = threading.Lock()
+        self.client = None
+        self.users = 0
+        self.retry_after = 0.0
+        self.online = None
+
+    def _open(self):
+        if self.client is not None:
+            try:
+                self.client.close()
+            except Exception:
+                pass
+        self.client = ModbusSerialClient(
+            port=self.port, baudrate=self.baudrate, bytesize=8,
+            parity='N', stopbits=1, timeout=TIMEOUT, retries=RETRIES
+        )
+        if not self.client.connect():
+            raise ConnectionError(f"cannot open {self.port}")
+
+    def write(self, slave_id, register, value_fn, force):
+        """Синхронная запись, вызывается в потоке. value_fn вычисляется под блокировкой."""
+        with self.lock:
+            if not force and time.monotonic() < self.retry_after:
+                return False
+            value = value_fn()
+            try:
+                if self.client is None or not self.client.connected:
+                    self._open()
+                resp = self.client.write_register(register, value, device_id=slave_id)
+                if resp is None or resp.isError():
+                    raise IOError(f"bad response: {resp}")
+            except Exception as e:
+                self.retry_after = time.monotonic() + RETRY_PAUSE
+                if self.online is not False:
+                    logger.warning(f"Modbus {self.port}: no link ({e}). Normal if hardware is unplugged")
+                self.online = False
+                return False
+            if self.online is False:
+                logger.warning(f"Modbus {self.port}: link restored")
+            self.online = True
+            return True
+
+    def close(self):
+        with self.lock:
+            if self.client is not None:
+                try:
+                    self.client.close()
+                except Exception:
+                    pass
+                self.client = None
+
+
+def _get_bus(port, baudrate):
+    bus = _buses.get(port)
+    if bus is None:
+        bus = _Bus(port, baudrate)
+        _buses[port] = bus
+    elif bus.baudrate != baudrate:
+        logger.warning(f"Modbus {port}: different baudrate {baudrate} ignored, using {bus.baudrate}")
+    bus.users += 1
+    return bus
+
+
+def _release_bus(bus):
+    bus.users -= 1
+    if bus.users <= 0:
+        bus.close()
+        if _buses.get(bus.port) is bus:
+            del _buses[bus.port]
+
 
 @parameters([
     Property.Text(label="Serial Port", configurable=True, default_value="/dev/ttyUSB0", description="Serial port (e.g., /dev/ttyUSB0)"),
@@ -21,14 +108,11 @@ class ModbusActor(CBPiActor):
 
     def __init__(self, cbpi, id, props):
         super(ModbusActor, self).__init__(cbpi, id, props)
-        self.client = None
-        # Желаемая мощность: запоминается и не обнуляется при выключении актора.
-        # Становится 0 только если пользователь сам задал 0.
+        self.bus = None
         self.power = 100
         self.state = False
 
     async def on_start(self):
-        """Инициализация при запуске"""
         try:
             self.serial_port = self.props.get("Serial Port", "/dev/ttyUSB0")
             self.baudrate = int(self.props.get("Baudrate", 4800))
@@ -40,25 +124,11 @@ class ModbusActor(CBPiActor):
                 logger.error("Cannot initialize Modbus: pymodbus library is missing")
                 return
 
-            await asyncio.sleep(0.1)
-
-            self.client = ModbusSerialClient(
-                port=self.serial_port,
-                baudrate=self.baudrate,
-                bytesize=8,
-                parity='N',
-                stopbits=1,
-                timeout=1
-            )
-
-            if self.client.connect():
-                logger.info(f"ModbusActor {self.id} connected to {self.serial_port}")
-            else:
-                logger.warning(f"ModbusActor {self.id} could not connect to {self.serial_port}")
-
+            self.bus = _get_bus(self.serial_port, self.baudrate)
+            logger.info(f"ModbusActor {self.id}: port {self.serial_port}, slave {self.slave_id}, register {self.register}")
+            await self._apply_output(force=True)
         except Exception as e:
             logger.error(f"Error initializing ModbusActor {self.id}: {e}")
-            self.client = None
 
     @staticmethod
     def _clamp(power):
@@ -69,60 +139,37 @@ class ModbusActor(CBPiActor):
             return 100
         return value
 
-    async def _apply_output(self):
-        """Записывает на выход мощность, если актор включён, иначе 0.
-        Запомненная мощность self.power при этом не меняется."""
-        if self.client is None or not self.client.connected:
-            try:
-                if self.client:
-                    self.client.close()
-                self.client = ModbusSerialClient(
-                    port=self.serial_port, baudrate=self.baudrate, bytesize=8,
-                    parity='N', stopbits=1, timeout=1
-                )
-                self.client.connect()
-            except Exception as e:
-                logger.warning(f"Reconnection failed: {e}")
+    def _current_value(self):
+        output_power = self.power if self.state else 0
+        return int((output_power / 100.0) * self.max_value)
 
-        if self.client and self.client.connected:
-            output_power = self.power if self.state else 0
-            register_value = int((output_power / 100.0) * self.max_value)
-            await self._write_register(register_value)
+    async def _apply_output(self, force=True):
+        if self.bus is None:
+            return False
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            None, self.bus.write, self.slave_id, self.register, self._current_value, force
+        )
 
     async def on(self, power=None):
         if power is not None:
             self.power = self._clamp(power)
         self.state = True
-        await self._apply_output()
+        await self._apply_output(force=True)
         await self.cbpi.actor.actor_update(self.id, self.power)
 
     async def off(self):
-        # Выход отключается, но запомненная мощность остаётся прежней
         self.state = False
-        await self._apply_output()
+        await self._apply_output(force=True)
         await self.cbpi.actor.actor_update(self.id, self.power)
 
     async def set_power(self, power):
         self.power = self._clamp(power)
-        await self._apply_output()
+        await self._apply_output(force=True)
         await self.cbpi.actor.actor_update(self.id, self.power)
-
-    async def _write_register(self, value):
-        """Вспомогательный метод для записи значения в регистр с проверкой ответа"""
-        try:
-            response = self.client.write_register(self.register, value, device_id=self.slave_id)
-            if response is None:
-                logger.warning(f"Modbus write returned None for actor {self.id}")
-            elif response.isError():
-                logger.warning(f"Modbus write error for actor {self.id} (Normal if hardware is unplugged)")
-            else:
-                logger.info(f"ModbusActor {self.id}: Wrote {value} to register {self.register}")
-        except Exception as e:
-            logger.warning(f"Modbus write exception: {e}")
 
     @action(key="Set Power", parameters=[Property.Number(label="Power", configurable=True, description="Power Setting [0-100]")])
     async def setpower(self, Power=100, **kwargs):
-        """Окно 'Set Power' в интерфейсе CBPi4"""
         await self.set_power(Power)
 
     def get_state(self):
@@ -130,25 +177,23 @@ class ModbusActor(CBPiActor):
 
     async def run(self):
         while self.running:
-            await asyncio.sleep(1)
+            await asyncio.sleep(REFRESH_SEC)
+            try:
+                await self._apply_output(force=False)
+            except Exception as e:
+                logger.warning(f"ModbusActor {self.id}: refresh error: {e}")
 
     async def on_stop(self):
-        """Безопасная остановка: сначала выключить выход (записать 0), потом закрыть порт"""
-        if self.client and self.client.connected:
+        if self.bus is not None:
             try:
-                # Принудительно записываем 0 в регистр, чтобы гарантированно выключить ТЭН/частотник
-                await self._write_register(0)
-                logger.info(f"ModbusActor {self.id}: Output forced to 0 on stop")
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, self.bus.write, self.slave_id, self.register, (lambda: 0), True)
+                logger.info(f"ModbusActor {self.id}: output forced to 0 on stop")
             except Exception as e:
                 logger.warning(f"Failed to write 0 on stop: {e}")
-
-        # Теперь закрываем порт
-        if self.client:
-            try:
-                self.client.close()
-            except Exception:
-                pass
-            logger.info(f"ModbusActor {self.id} stopped and port closed")
+            _release_bus(self.bus)
+            self.bus = None
+            logger.info(f"ModbusActor {self.id} stopped")
 
 
 def setup(cbpi):
