@@ -111,6 +111,7 @@ class ModbusActor(CBPiActor):
         self.bus = None
         self.power = 100
         self.state = False
+        self._dirty = asyncio.Event()
 
     async def on_start(self):
         try:
@@ -126,7 +127,7 @@ class ModbusActor(CBPiActor):
 
             self.bus = _get_bus(self.serial_port, self.baudrate)
             logger.info(f"ModbusActor {self.id}: port {self.serial_port}, slave {self.slave_id}, register {self.register}")
-            await self._apply_output(force=True)
+            self._dirty.set()
         except Exception as e:
             logger.error(f"Error initializing ModbusActor {self.id}: {e}")
 
@@ -155,18 +156,18 @@ class ModbusActor(CBPiActor):
         if power is not None:
             self.power = self._clamp(power)
         self.state = True
-        await self._apply_output(force=True)
         await self.cbpi.actor.actor_update(self.id, self.power)
+        self._dirty.set()
 
     async def off(self):
         self.state = False
-        await self._apply_output(force=True)
         await self.cbpi.actor.actor_update(self.id, self.power)
+        self._dirty.set()
 
     async def set_power(self, power):
         self.power = self._clamp(power)
-        await self._apply_output(force=True)
         await self.cbpi.actor.actor_update(self.id, self.power)
+        self._dirty.set()
 
     @action(key="Set Power", parameters=[Property.Number(label="Power", configurable=True, description="Power Setting [0-100]")])
     async def setpower(self, Power=100, **kwargs):
@@ -177,13 +178,19 @@ class ModbusActor(CBPiActor):
 
     async def run(self):
         while self.running:
-            await asyncio.sleep(REFRESH_SEC)
             try:
-                await self._apply_output(force=False)
+                await asyncio.wait_for(self._dirty.wait(), timeout=REFRESH_SEC)
+                self._dirty.clear()
+                force = True
+            except asyncio.TimeoutError:
+                force = False
+            try:
+                await self._apply_output(force=force)
             except Exception as e:
-                logger.warning(f"ModbusActor {self.id}: refresh error: {e}")
+                logger.warning(f"ModbusActor {self.id}: write error: {e}")
 
     async def on_stop(self):
+        self.state = False
         if self.bus is not None:
             try:
                 loop = asyncio.get_running_loop()
